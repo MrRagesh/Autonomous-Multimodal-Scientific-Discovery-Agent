@@ -1,0 +1,47 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{geometry}
+\usepackage{booktabs}
+\usepackage{hyperref}
+
+\geometry{margin=1in}
+
+\title{<<PAPER_TITLE>>}
+\author{<<AUTHORS>>}
+\date{<<DATE>>}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+<<ABSTRACT_TEXT>>
+\end{abstract}
+
+\section{Introduction}
+<<INTRODUCTION_TEXT>>
+
+\section{Methodology}
+<<METHODOLOGY_TEXT>>
+
+\section{Key Findings}
+<<KEY_FINDINGS_TEXT>>
+
+\begin{table}[h]
+\centering
+\caption{Summary of Extracted Scientific Findings}
+\begin{tabular}{p{3.5cm} p{5.5cm} p{3.5cm}}
+\toprule
+\textbf{Source / Artifact} & \textbf{Finding / Claim} & \textbf{Confidence / Notes} \\
+\midrule
+<<FINDINGS_TABLE_ROWS>>
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Conclusion and Future Work}
+<<CONCLUSION_TEXT>>
+
+\end{document}
