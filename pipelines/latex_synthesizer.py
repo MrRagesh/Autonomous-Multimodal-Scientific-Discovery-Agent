@@ -21,8 +21,7 @@ _LATEX_ESCAPES: tuple[tuple[str, str], ...] = (
     ("^", r"\textasciicircum{}"),
 )
 
-_BACKSLASH_PLACEHOLDER = "__LATEX_ESCAPED_BACKSLASH__"
-
+_BACKSLASH_PLACEHOLDER = "LATEXBACKSLASHTOKEN"
 
 def escape_latex(text: str) -> str:
     """Escape special LaTeX characters in plain text strings."""
