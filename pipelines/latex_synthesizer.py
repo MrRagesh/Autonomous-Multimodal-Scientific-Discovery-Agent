@@ -163,6 +163,39 @@ def build_synthesis_payload(
         "conclusion": conclusion,
         "draft_date": resolved_date,
     }
+def write_markdown_summary(
+    payload: Mapping[str, Any],
+    output_path: Path,
+) -> Path:
+    title = str(payload.get("title", "Untitled Draft")).strip()
+    draft_date = str(payload.get("draft_date", date.today().isoformat())).strip()
+    authors = ", ".join(str(a).strip() for a in payload.get("authors", ()) if str(a).strip())
+    abstract = str(payload.get("abstract", "")).strip()
+    key_findings = str(payload.get("key_findings", "")).strip()
+    conclusion = str(payload.get("conclusion", "")).strip()
+    findings_table = list(payload.get("findings_table", ()))
+
+    lines = [
+        f"# {title}",
+        "",
+        f"- **Date:** {draft_date}",
+        f"- **Authors:** {authors or 'Research Team'}",
+        f"- **Recorded Findings:** {len(findings_table)}",
+        "",
+        "## Abstract",
+        abstract,
+        "",
+        "## Key Findings",
+        key_findings or "None recorded.",
+        "",
+        "## Conclusion",
+        conclusion,
+        "",
+    ]
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text("\n".join(lines), encoding="utf-8")
+    return output_path
 
 if __name__ == "__main__":
     project_root = Path(__file__).resolve().parent.parent
