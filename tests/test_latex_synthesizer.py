@@ -1,5 +1,5 @@
 from __future__ import annotations
-
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -164,6 +164,59 @@ class TestLatexSynthesizer(unittest.TestCase):
             self.assertIn("2026-12-16", content)
             self.assertIn("Module_A", content)
 
+def test_synthesizes_from_payload_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            template_file = root / "research_draft.tex"
+            payload_file = root / "payload.json"
+            tex_out = root / "out" / "draft.tex"
+            md_out = root / "out" / "summary.md"
 
+            template_file.write_text(
+                (
+                    "\\title{<<PAPER_TITLE>>}\n"
+                    "\\author{<<AUTHORS>>}\n"
+                    "\\date{<<DATE>>}\n"
+                    "<<ABSTRACT_TEXT>>\n"
+                    "<<INTRODUCTION_TEXT>>\n"
+                    "<<METHODOLOGY_TEXT>>\n"
+                    "<<KEY_FINDINGS_TEXT>>\n"
+                    "<<FINDINGS_TABLE_ROWS>>\n"
+                    "<<CONCLUSION_TEXT>>\n"
+                ),
+                encoding="utf-8",
+            )
+            payload_file.write_text(
+                json.dumps(
+                    {
+                        "title": "JSON Draft",
+                        "authors": ["Devyani Thakur"],
+                        "findings": [
+                            {
+                                "source": "Paper_X",
+                                "claim": "Latency dropped 20%",
+                                "notes": "Checked",
+                            }
+                        ],
+                        "pipeline_notes": ["Integration ready."],
+                        "draft_date": "2026-12-18",
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            tex_path, md_path = synthesize_from_payload_file(
+                payload_path=payload_file,
+                template_path=template_file,
+                latex_output_path=tex_out,
+                markdown_output_path=md_out,
+            )
+
+            self.assertTrue(tex_path.exists())
+            self.assertIsNotNone(md_path)
+            assert md_path is not None
+            self.assertTrue(md_path.exists())
+            self.assertIn("JSON Draft", tex_path.read_text(encoding="utf-8"))
+            self.assertIn("# JSON Draft", md_path.read_text(encoding="utf-8"))
 if __name__ == "__main__":
     unittest.main()

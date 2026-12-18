@@ -1,7 +1,7 @@
 """Synthesize a LaTeX research draft from structured discovery findings."""
 
 from __future__ import annotations
-
+import json
 import re
 from datetime import date
 from pathlib import Path
@@ -196,6 +196,40 @@ def write_markdown_summary(
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text("\n".join(lines), encoding="utf-8")
     return output_path
+
+def synthesize_from_payload_file(
+    payload_path: Path,
+    template_path: Path,
+    latex_output_path: Path,
+    markdown_output_path: Path | None = None,
+) -> tuple[Path, Path | None]:
+    data = json.loads(payload_path.read_text(encoding="utf-8"))
+    payload = build_synthesis_payload(
+        title=str(data.get("title", "Untitled Draft")),
+        authors=list(data.get("authors", ())),
+        findings=list(data.get("findings", ())),
+        pipeline_notes=list(data.get("pipeline_notes", ())),
+        draft_date=data.get("draft_date"),
+    )
+    tex_path = synthesize_latex_draft(
+        template_path=template_path,
+        output_path=latex_output_path,
+        title=payload["title"],
+        authors=payload["authors"],
+        abstract=payload["abstract"],
+        introduction=payload["introduction"],
+        methodology=payload["methodology"],
+        key_findings=payload["key_findings"],
+        findings_table=payload["findings_table"],
+        conclusion=payload["conclusion"],
+        draft_date=payload["draft_date"],
+    )
+    md_path = (
+        write_markdown_summary(payload, markdown_output_path)
+        if markdown_output_path is not None
+        else None
+    )
+    return tex_path, md_path
 
 if __name__ == "__main__":
     project_root = Path(__file__).resolve().parent.parent
