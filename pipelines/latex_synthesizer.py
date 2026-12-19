@@ -90,6 +90,18 @@ def synthesize_latex_draft(
     output_path.write_text(content, encoding="utf-8")
     return output_path
 
+def validate_synthesis_payload(
+    *,
+    title: str,
+    findings: Sequence[Mapping[str, str]],
+) -> None:
+    if not title or not title.strip():
+        raise ValueError("Draft title must be a non-empty string.")
+    for index, item in enumerate(findings):
+        if not isinstance(item, Mapping):
+            raise ValueError(f"Finding at index {index} must be a mapping.")
+        if not str(item.get("claim", "")).strip():
+            raise ValueError(f"Finding at index {index} is missing a non-empty claim.")
 def build_synthesis_payload(
     *,
     title: str,
@@ -98,6 +110,7 @@ def build_synthesis_payload(
     pipeline_notes: Sequence[str] = (),
     draft_date: str | None = None,
 ) -> dict[str, Any]:
+    validate_synthesis_payload(title=title, findings=findings)
     """Build structured section text and table rows from raw findings list."""
     resolved_date = draft_date or date.today().isoformat()
     total_claims = len(findings)

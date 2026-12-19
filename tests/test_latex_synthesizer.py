@@ -10,10 +10,20 @@ from pipelines.latex_synthesizer import (
     format_findings_rows,
     synthesize_latex_draft,
     write_markdown_summary,
+    validate_synthesis_payload,
 )
 
 
 class TestLatexSynthesizer(unittest.TestCase):
+    def test_validates_payload_title_and_claims(self) -> None:
+        with self.assertRaises(ValueError):
+            validate_synthesis_payload(title="   ", findings=[])
+
+        with self.assertRaises(ValueError):
+            validate_synthesis_payload(
+                title="Valid Title",
+                findings=[{"source": "Doc_1", "claim": ""}],
+            )
     def test_escapes_special_latex_characters(self) -> None:
         raw = r"100% & $5_a #1 {test} ~ \ path^2"
         escaped = escape_latex(raw)
