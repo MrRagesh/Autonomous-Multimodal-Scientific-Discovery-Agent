@@ -1,8 +1,14 @@
-"""Statistical Critic Agent combining deterministic checks with Gemini reasoning."""
+"""Statistical Critic Agent combining deterministic checks with Gemini reasoning.
+
+Enforces deterministic statistical significance thresholds (`p < 0.05`, valid
+95% confidence intervals excluding zero, and minimum sample size `n >= 30`)
+before combining results with structured Gemini peer-review reasoning.
+"""
 
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+import json
 import math
 from pathlib import Path
 from typing import Literal
@@ -79,25 +85,57 @@ class CriticReviewResult:
     model: str
 
 
+def validate_p_value(p_value: float, alpha: float = ALPHA_THRESHOLD) -> bool:
+    """Return True if p_value is finite and strictly below alpha (default p < 0.05)."""
+    return math.isfinite(p_value) and (0.0 <= p_value < alpha)
+
+
+def validate_confidence_interval(ci: list[float]) -> tuple[bool, bool]:
+    """Validate a 95% confidence interval and check whether it excludes zero.
+
+    Returns:
+        Tuple ``(is_valid, excludes_zero)`` where ``is_valid`` confirms two finite
+        ordered bounds ``low < high`` and ``excludes_zero`` confirms ``0.0`` lies
+        outside ``[low, high]``.
+    """
+    is_valid = (
+        isinstance(ci, list)
+        and len(ci) == 2
+        and all(math.isfinite(v) for v in ci)
+        and ci[0] < ci[1]
+    )
+    excludes_zero = is_valid and (ci[0] > 0.0 or ci[1] < 0.0)
+    return is_valid, excludes_zero
+
+
+def validate_sample_size(
+    sample_size: int, min_samples: int = MIN_SAMPLE_SIZE
+) -> bool:
+    """Return True if sample_size meets the minimum per-group threshold (n >= 30)."""
+    return isinstance(sample_size, int) and sample_size >= min_samples
+
+
+def enforce_verdict_thresholds(
+    llm_verdict: Literal["APPROVED", "REJECTED"],
+    audit: DeterministicAudit,
+) -> Literal["APPROVED", "REJECTED"]:
+    """Enforce deterministic p-value, CI, and sample-size gates on the final verdict."""
+    return llm_verdict if audit.passed_all_required else "REJECTED"
+
+
 def run_deterministic_checks(experiment: ExperimentResult) -> DeterministicAudit:
-    """Validate p-value, 95% confidence interval, sample size, and effect size."""
+    """Validate p < 0.05, 95% confidence interval, minimum sample size, and effect size."""
     failures: list[str] = []
 
     p_val = experiment.p_value
-    p_significant = math.isfinite(p_val) and (0.0 <= p_val < ALPHA_THRESHOLD)
+    p_significant = validate_p_value(p_val, alpha=ALPHA_THRESHOLD)
     if not p_significant:
         failures.append(
             f"p_value={p_val} does not satisfy 0 <= p < {ALPHA_THRESHOLD}."
         )
 
     ci = experiment.confidence_interval_95
-    ci_valid = (
-        isinstance(ci, list)
-        and len(ci) == 2
-        and all(math.isfinite(v) for v in ci)
-        and ci[0] < ci[1]
-    )
-    ci_excludes_zero = ci_valid and (ci[0] > 0.0 or ci[1] < 0.0)
+    ci_valid, ci_excludes_zero = validate_confidence_interval(ci)
     if not ci_valid:
         failures.append(f"Invalid 95% confidence interval: {ci}.")
     elif not ci_excludes_zero:
@@ -105,7 +143,7 @@ def run_deterministic_checks(experiment: ExperimentResult) -> DeterministicAudit
             f"95% confidence interval {ci} includes 0.0 (no statistically clear difference)."
         )
 
-    sample_ok = experiment.sample_size >= MIN_SAMPLE_SIZE
+    sample_ok = validate_sample_size(experiment.sample_size, min_samples=MIN_SAMPLE_SIZE)
     if not sample_ok:
         failures.append(
             f"sample_size={experiment.sample_size} is below minimum threshold ({MIN_SAMPLE_SIZE})."
@@ -165,14 +203,13 @@ def _format_critic_markdown(
         "review": review.model_dump(),
     }
 
-    import json
-
     return (
         f"# Statistical Critic Review: {paper_title}\n\n"
         f"- **ArXiv ID:** `{arxiv_id}`\n"
         f"- **Verdict:** **{verdict}**\n"
         f"- **Model:** `{model}`\n"
-        f"- **Experiment Script:** `{experiment.script_path}`\n\n"
+        f"- **Experiment Script:** `{experiment.script_path}`\n"
+        f"- **Enforced Gates:** `p < {ALPHA_THRESHOLD}`, 95% CI excludes `0.0`, `sample_size >= {MIN_SAMPLE_SIZE}`\n\n"
         "## Executive Summary\n"
         f"{review.executive_summary}\n\n"
         "## Deterministic Statistical Checks\n"
@@ -268,9 +305,7 @@ def evaluate_experiment(
     else:
         raise RuntimeError("Gemini returned an empty response for the critic review.")
 
-    final_verdict: Literal["APPROVED", "REJECTED"] = (
-        review.verdict if audit.passed_all_required else "REJECTED"
-    )
+    final_verdict = enforce_verdict_thresholds(review.verdict, audit)
     if final_verdict != review.verdict:
         review = review.model_copy(
             update={
