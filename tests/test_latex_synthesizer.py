@@ -12,6 +12,7 @@ from pipelines.latex_synthesizer import (
     write_markdown_summary,
     validate_synthesis_payload,
     check_latex_draft,
+    format_qa_report,
 )
 
 
@@ -242,5 +243,18 @@ def test_checks_latex_draft_issues(self) -> None:
             issues = check_latex_draft(bad_draft)
             self.assertIn("Unreplaced template placeholder detected.", issues)
             self.assertIn("Missing \\title command.", issues)
+
+
+def test_formats_qa_report(self) -> None:
+        path = Path("draft.tex")
+        passed = format_qa_report(path, [])
+        self.assertIn("QA Status: PASS", passed)
+        self.assertIn("Issues: None", passed)
+
+        failed = format_qa_report(path, ["Missing \\title command."])
+        self.assertIn("QA Status: FAIL", failed)
+        self.assertIn("- Missing \\title command.", failed)
+        
+                    
 if __name__ == "__main__":
     unittest.main()

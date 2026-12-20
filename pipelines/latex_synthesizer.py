@@ -255,6 +255,20 @@ def check_latex_draft(tex_path: Path) -> list[str]:
         issues.append("Missing \\title command.")
     return issues
 
+def format_qa_report(tex_path: Path, issues: Sequence[str]) -> str:
+    status = "PASS" if not issues else "FAIL"
+    lines = [
+        f"QA Status: {status}",
+        f"File: {tex_path}",
+    ]
+    if not issues:
+        lines.append("Issues: None")
+    else:
+        lines.append("Issues:")
+        for issue in issues:
+            lines.append(f"- {issue}")
+    return "\n".join(lines)
+
 if __name__ == "__main__":
     project_root = Path(__file__).resolve().parent.parent
     sample_output = synthesize_latex_draft(
