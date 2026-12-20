@@ -244,6 +244,17 @@ def synthesize_from_payload_file(
     )
     return tex_path, md_path
 
+def check_latex_draft(tex_path: Path) -> list[str]:
+    content = tex_path.read_text(encoding="utf-8")
+    issues: list[str] = []
+    if not content.strip():
+        issues.append("Draft file is empty.")
+    if "<<" in content or ">>" in content:
+        issues.append("Unreplaced template placeholder detected.")
+    if "\\title{" not in content:
+        issues.append("Missing \\title command.")
+    return issues
+
 if __name__ == "__main__":
     project_root = Path(__file__).resolve().parent.parent
     sample_output = synthesize_latex_draft(

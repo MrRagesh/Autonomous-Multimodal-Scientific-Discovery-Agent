@@ -11,6 +11,7 @@ from pipelines.latex_synthesizer import (
     synthesize_latex_draft,
     write_markdown_summary,
     validate_synthesis_payload,
+    check_latex_draft,
 )
 
 
@@ -228,5 +229,18 @@ def test_synthesizes_from_payload_file(self) -> None:
             self.assertTrue(md_path.exists())
             self.assertIn("JSON Draft", tex_path.read_text(encoding="utf-8"))
             self.assertIn("# JSON Draft", md_path.read_text(encoding="utf-8"))
+
+def test_checks_latex_draft_issues(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            good_draft = root / "good.tex"
+            good_draft.write_text("\\title{Ok}\nBody text.", encoding="utf-8")
+            self.assertEqual(check_latex_draft(good_draft), [])
+
+            bad_draft = root / "bad.tex"
+            bad_draft.write_text("<<MISSING_TITLE>>", encoding="utf-8")
+            issues = check_latex_draft(bad_draft)
+            self.assertIn("Unreplaced template placeholder detected.", issues)
+            self.assertIn("Missing \\title command.", issues)
 if __name__ == "__main__":
     unittest.main()
