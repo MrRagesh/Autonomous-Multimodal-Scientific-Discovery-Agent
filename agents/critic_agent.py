@@ -11,11 +11,11 @@ from dataclasses import asdict, dataclass
 import json
 import math
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from google import genai
 from google.genai import types
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from agents.experiment_runner import ExperimentResult
 from agents.multimodal_analyst import DEFAULT_MODEL, get_gemini_api_key
@@ -85,12 +85,49 @@ class CriticReviewResult:
     model: str
 
 
-def validate_p_value(p_value: float, alpha: float = ALPHA_THRESHOLD) -> bool:
+def _coerce_finite_float(value: Any) -> float | None:
+    """Safely convert numeric values to a finite float, rejecting None, bools, and NaN/Inf."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return None
+    return numeric if math.isfinite(numeric) else None
+
+
+def _coerce_int(value: Any) -> int | None:
+    """Safely convert an integer-like value while rejecting booleans and non-integral floats."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if math.isfinite(value) and value.is_integer() else None
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return None
+        try:
+            return int(stripped)
+        except ValueError:
+            return None
+    return None
+
+
+def _format_float_or_na(value: Any, fmt: str = ".4f") -> str:
+    """Format a numeric metric safely, returning 'N/A' for missing or invalid values."""
+    numeric = _coerce_finite_float(value)
+    return format(numeric, fmt) if numeric is not None else "N/A"
+
+
+def validate_p_value(p_value: Any, alpha: float = ALPHA_THRESHOLD) -> bool:
     """Return True if p_value is finite and strictly below alpha (default p < 0.05)."""
-    return math.isfinite(p_value) and (0.0 <= p_value < alpha)
+    numeric = _coerce_finite_float(p_value)
+    return numeric is not None and (0.0 <= numeric < alpha)
 
 
-def validate_confidence_interval(ci: list[float]) -> tuple[bool, bool]:
+def validate_confidence_interval(ci: Any) -> tuple[bool, bool]:
     """Validate a 95% confidence interval and check whether it excludes zero.
 
     Returns:
@@ -98,21 +135,22 @@ def validate_confidence_interval(ci: list[float]) -> tuple[bool, bool]:
         ordered bounds ``low < high`` and ``excludes_zero`` confirms ``0.0`` lies
         outside ``[low, high]``.
     """
-    is_valid = (
-        isinstance(ci, list)
-        and len(ci) == 2
-        and all(math.isfinite(v) for v in ci)
-        and ci[0] < ci[1]
-    )
-    excludes_zero = is_valid and (ci[0] > 0.0 or ci[1] < 0.0)
-    return is_valid, excludes_zero
+    if not isinstance(ci, (list, tuple)) or len(ci) != 2:
+        return False, False
+    low = _coerce_finite_float(ci[0])
+    high = _coerce_finite_float(ci[1])
+    if low is None or high is None or low >= high:
+        return False, False
+    excludes_zero = low > 0.0 or high < 0.0
+    return True, excludes_zero
 
 
 def validate_sample_size(
-    sample_size: int, min_samples: int = MIN_SAMPLE_SIZE
+    sample_size: Any, min_samples: int = MIN_SAMPLE_SIZE
 ) -> bool:
-    """Return True if sample_size meets the minimum per-group threshold (n >= 30)."""
-    return isinstance(sample_size, int) and sample_size >= min_samples
+    """Return True if sample_size is positive and meets the minimum threshold (n >= 30)."""
+    parsed = _coerce_int(sample_size)
+    return parsed is not None and parsed > 0 and parsed >= min_samples
 
 
 def enforce_verdict_thresholds(
@@ -123,38 +161,131 @@ def enforce_verdict_thresholds(
     return llm_verdict if audit.passed_all_required else "REJECTED"
 
 
-def run_deterministic_checks(experiment: ExperimentResult) -> DeterministicAudit:
+def normalize_experiment_result(
+    experiment: ExperimentResult | dict[str, Any] | str,
+    arxiv_id: str = "unknown",
+) -> tuple[ExperimentResult | None, list[str]]:
+    """Safely normalize an ExperimentResult, dict, or JSON string into ExperimentResult.
+
+    Returns:
+        ``(normalized_result, diagnostic_errors)``. If the payload is malformed JSON
+        or non-mapping data, ``normalized_result`` is ``None`` with clear diagnostics.
+    """
+    diagnostics: list[str] = []
+    if isinstance(experiment, ExperimentResult):
+        return experiment, diagnostics
+
+    raw: Any = experiment
+    if isinstance(experiment, str):
+        try:
+            raw = json.loads(experiment)
+        except json.JSONDecodeError as exc:
+            return None, [f"Malformed JSON experiment output: {exc.msg} (line {exc.lineno})."]
+
+    if not isinstance(raw, dict):
+        return None, [
+            f"Malformed experiment output: expected ExperimentResult, dict, or JSON string, got {type(raw).__name__}."
+        ]
+
+    p_val = _coerce_finite_float(raw.get("p_value"))
+    if p_val is None:
+        diagnostics.append(f"Missing or invalid p_value in experiment output: {raw.get('p_value')!r}.")
+    effect = _coerce_finite_float(raw.get("effect_size"))
+    if effect is None:
+        diagnostics.append(f"Missing or invalid effect_size in experiment output: {raw.get('effect_size')!r}.")
+    sample_n = _coerce_int(raw.get("sample_size"))
+    if sample_n is None:
+        diagnostics.append(f"Missing or invalid sample_size in experiment output: {raw.get('sample_size')!r}.")
+    base_mean = _coerce_finite_float(raw.get("baseline_mean"))
+    prop_mean = _coerce_finite_float(raw.get("proposed_mean"))
+
+    ci_raw = raw.get("confidence_interval_95")
+    ci_list = (
+        [c for c in ci_raw]
+        if isinstance(ci_raw, (list, tuple))
+        else []
+    )
+
+    normalized = ExperimentResult(
+        arxiv_id=str(raw.get("arxiv_id") or arxiv_id),
+        script_path=Path(str(raw.get("script_path") or "unavailable_experiment.py")),
+        hypothesis_tested=str(raw.get("hypothesis_tested") or "(missing hypothesis)"),
+        experiment_design=str(raw.get("experiment_design") or "(missing design)"),
+        p_value=p_val if p_val is not None else float("nan"),
+        confidence_interval_95=ci_list,
+        effect_size=effect if effect is not None else float("nan"),
+        sample_size=sample_n if sample_n is not None else 0,
+        baseline_mean=base_mean if base_mean is not None else float("nan"),
+        proposed_mean=prop_mean if prop_mean is not None else float("nan"),
+        execution_logs=str(raw.get("execution_logs") or ""),
+        raw_metrics=raw,
+    )
+    return normalized, diagnostics
+
+
+def run_deterministic_checks(
+    experiment: ExperimentResult | dict[str, Any] | str,
+) -> DeterministicAudit:
     """Validate p < 0.05, 95% confidence interval, minimum sample size, and effect size."""
+    normalized, parse_diagnostics = normalize_experiment_result(experiment)
+    if normalized is None:
+        return DeterministicAudit(
+            p_value_significant=False,
+            confidence_interval_valid=False,
+            confidence_interval_excludes_zero=False,
+            sample_size_adequate=False,
+            effect_size_meaningful=False,
+            passed_all_required=False,
+            failure_reasons=parse_diagnostics,
+        )
+
     failures: list[str] = []
 
-    p_val = experiment.p_value
+    p_val = _coerce_finite_float(getattr(normalized, "p_value", None))
     p_significant = validate_p_value(p_val, alpha=ALPHA_THRESHOLD)
-    if not p_significant:
+    if p_val is None:
+        failures.append(
+            f"Missing or non-finite p_value ({getattr(normalized, 'p_value', None)!r}); cannot verify p < {ALPHA_THRESHOLD}."
+        )
+    elif not p_significant:
         failures.append(
             f"p_value={p_val} does not satisfy 0 <= p < {ALPHA_THRESHOLD}."
         )
 
-    ci = experiment.confidence_interval_95
+    ci = getattr(normalized, "confidence_interval_95", None)
     ci_valid, ci_excludes_zero = validate_confidence_interval(ci)
     if not ci_valid:
-        failures.append(f"Invalid 95% confidence interval: {ci}.")
+        failures.append(
+            f"Missing or malformed 95% confidence interval: {ci!r} (expected two finite ordered numbers [low, high])."
+        )
     elif not ci_excludes_zero:
         failures.append(
             f"95% confidence interval {ci} includes 0.0 (no statistically clear difference)."
         )
 
-    sample_ok = validate_sample_size(experiment.sample_size, min_samples=MIN_SAMPLE_SIZE)
-    if not sample_ok:
+    raw_n = getattr(normalized, "sample_size", None)
+    parsed_n = _coerce_int(raw_n)
+    sample_ok = validate_sample_size(raw_n, min_samples=MIN_SAMPLE_SIZE)
+    if parsed_n is None:
+        failures.append(f"Missing or non-integer sample_size: {raw_n!r}.")
+    elif parsed_n <= 0:
         failures.append(
-            f"sample_size={experiment.sample_size} is below minimum threshold ({MIN_SAMPLE_SIZE})."
+            f"Non-positive sample_size={parsed_n}; must be positive and >= {MIN_SAMPLE_SIZE}."
+        )
+    elif not sample_ok:
+        failures.append(
+            f"sample_size={parsed_n} is below minimum threshold ({MIN_SAMPLE_SIZE})."
         )
 
-    effect_ok = math.isfinite(experiment.effect_size) and (
-        abs(experiment.effect_size) >= MIN_EFFECT_SIZE
-    )
-    if not effect_ok:
+    effect_val = _coerce_finite_float(getattr(normalized, "effect_size", None))
+    effect_ok = effect_val is not None and abs(effect_val) >= MIN_EFFECT_SIZE
+    if effect_val is None:
         failures.append(
-            f"|effect_size|={abs(experiment.effect_size):.4f} is below {MIN_EFFECT_SIZE}."
+            f"Missing or non-finite effect_size ({getattr(normalized, 'effect_size', None)!r})."
+        )
+    elif not effect_ok:
+        failures.append(
+            f"|effect_size|={abs(effect_val):.4f} is below {MIN_EFFECT_SIZE}."
         )
 
     passed_required = p_significant and ci_valid and ci_excludes_zero and sample_ok
@@ -223,9 +354,20 @@ def build_structured_audit_payload(
     }
 
 
+def _sanitize_json_value(value: Any) -> Any:
+    """Recursively replace non-finite floats with None for strict JSON output."""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {k: _sanitize_json_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_json_value(v) for v in value]
+    return value
+
+
 def format_structured_audit_json(payload: dict[str, object]) -> str:
-    """Serialize a structured statistical audit payload to formatted JSON."""
-    return json.dumps(payload, indent=2)
+    """Serialize a structured statistical audit payload to strict formatted JSON."""
+    return json.dumps(_sanitize_json_value(payload), indent=2, allow_nan=False)
 
 
 def _format_critic_markdown(
@@ -277,11 +419,11 @@ def _format_critic_markdown(
         "## Deterministic Statistical Checks\n"
         "| Check | Value / Threshold | Passed |\n"
         "| :--- | :--- | :---: |\n"
-        f"| p-value (< {ALPHA_THRESHOLD}) | `{experiment.p_value:.6g}` | {'PASS' if audit.p_value_significant else 'FAIL'} |\n"
+        f"| p-value (< {ALPHA_THRESHOLD}) | `{_format_float_or_na(experiment.p_value, '.6g')}` | {'PASS' if audit.p_value_significant else 'FAIL'} |\n"
         f"| 95% CI valid & excludes 0 | `{experiment.confidence_interval_95}` | {'PASS' if (audit.confidence_interval_valid and audit.confidence_interval_excludes_zero) else 'FAIL'} |\n"
         f"| Sample size (>= {MIN_SAMPLE_SIZE}) | `{experiment.sample_size}` | {'PASS' if audit.sample_size_adequate else 'FAIL'} |\n"
-        f"| Effect size (|d| >= {MIN_EFFECT_SIZE}) | `{experiment.effect_size:.4f}` | {'PASS' if audit.effect_size_meaningful else 'WARN'} |\n"
-        f"| Baseline vs. Proposed Mean | `{experiment.baseline_mean:.4f}` vs. `{experiment.proposed_mean:.4f}` | - |\n\n"
+        f"| Effect size (|d| >= {MIN_EFFECT_SIZE}) | `{_format_float_or_na(experiment.effect_size, '.4f')}` | {'PASS' if audit.effect_size_meaningful else 'WARN'} |\n"
+        f"| Baseline vs. Proposed Mean | `{_format_float_or_na(experiment.baseline_mean, '.4f')}` vs. `{_format_float_or_na(experiment.proposed_mean, '.4f')}` | - |\n\n"
         "### Deterministic Failure Reasons\n"
         f"{failures_md}\n\n"
         "## Statistical & Methodological Audit\n"
@@ -299,10 +441,29 @@ def _format_critic_markdown(
     )
 
 
+def _build_fallback_review(
+    audit: DeterministicAudit, diagnostic_reason: str
+) -> CriticReviewSchema:
+    """Create a deterministic REJECTED review when LLM output or inputs are malformed."""
+    combined_feedback = list(audit.failure_reasons) + [diagnostic_reason]
+    return CriticReviewSchema(
+        verdict="REJECTED",
+        p_value_audit="Deterministic gate evaluated; see failure reasons for p-value diagnostics.",
+        confidence_interval_audit="Deterministic gate evaluated; see failure reasons for 95% CI diagnostics.",
+        sample_size_and_rigor_audit="Deterministic gate evaluated; see failure reasons for sample size diagnostics.",
+        statistical_feedback=combined_feedback,
+        revision_recommendations=[
+            "Verify experiment outputs include finite p_value, valid 95% CI [low, high], and sample_size >= 30.",
+            "Re-run the experiment and critic audit once outputs are valid JSON.",
+        ],
+        executive_summary=f"REJECTED due to diagnostic failure: {diagnostic_reason}",
+    )
+
+
 def evaluate_experiment(
     arxiv_id: str,
     paper_title: str,
-    experiment: ExperimentResult,
+    experiment: ExperimentResult | dict[str, Any] | str,
     report_path: str | Path,
     model: str = DEFAULT_MODEL,
     api_key: str | None = None,
@@ -312,22 +473,68 @@ def evaluate_experiment(
     if not resolved_key:
         raise ValueError("GEMINI_API_KEY is required for the Statistical Critic Agent.")
 
+    normalized_exp, parse_errors = normalize_experiment_result(experiment, arxiv_id=arxiv_id)
     audit = run_deterministic_checks(experiment)
-    script_code = experiment.script_path.read_text(encoding="utf-8")
-    analysis_excerpt = Path(report_path).read_text(encoding="utf-8")[:6_000]
+    if normalized_exp is None:
+        diagnostic = "; ".join(parse_errors) or "Malformed experiment payload."
+        fallback_exp = ExperimentResult(
+            arxiv_id=arxiv_id,
+            script_path=Path("unavailable_experiment.py"),
+            hypothesis_tested="(malformed experiment output)",
+            experiment_design="(unavailable)",
+            p_value=float("nan"),
+            confidence_interval_95=[],
+            effect_size=float("nan"),
+            sample_size=0,
+            baseline_mean=float("nan"),
+            proposed_mean=float("nan"),
+            execution_logs="",
+            raw_metrics={},
+        )
+        review = _build_fallback_review(audit, diagnostic)
+        markdown = _format_critic_markdown(
+            arxiv_id=arxiv_id,
+            paper_title=paper_title,
+            verdict="REJECTED",
+            experiment=fallback_exp,
+            audit=audit,
+            review=review,
+            model=model,
+        )
+        return CriticReviewResult(
+            arxiv_id=arxiv_id,
+            paper_title=paper_title,
+            verdict="REJECTED",
+            deterministic_audit=audit,
+            review=review,
+            markdown_review=markdown,
+            model=model,
+        )
+
+    script_code = (
+        normalized_exp.script_path.read_text(encoding="utf-8")
+        if normalized_exp.script_path.is_file()
+        else "(experiment script file not found on disk)"
+    )
+    report_file = Path(report_path)
+    analysis_excerpt = (
+        report_file.read_text(encoding="utf-8")[:6_000]
+        if report_file.is_file()
+        else "(analysis report file not found on disk)"
+    )
 
     prompt = (
         "You are a rigorous Statistical Critic Agent reviewing a computational experiment.\n\n"
         f"Paper: {paper_title} ({arxiv_id})\n"
-        f"Hypothesis Tested: {experiment.hypothesis_tested}\n"
-        f"Experiment Design: {experiment.experiment_design}\n\n"
+        f"Hypothesis Tested: {normalized_exp.hypothesis_tested}\n"
+        f"Experiment Design: {normalized_exp.experiment_design}\n\n"
         "Observed Metrics:\n"
-        f"- baseline_mean: {experiment.baseline_mean}\n"
-        f"- proposed_mean: {experiment.proposed_mean}\n"
-        f"- p_value: {experiment.p_value}\n"
-        f"- confidence_interval_95: {experiment.confidence_interval_95}\n"
-        f"- effect_size: {experiment.effect_size}\n"
-        f"- sample_size: {experiment.sample_size}\n\n"
+        f"- baseline_mean: {normalized_exp.baseline_mean}\n"
+        f"- proposed_mean: {normalized_exp.proposed_mean}\n"
+        f"- p_value: {normalized_exp.p_value}\n"
+        f"- confidence_interval_95: {normalized_exp.confidence_interval_95}\n"
+        f"- effect_size: {normalized_exp.effect_size}\n"
+        f"- sample_size: {normalized_exp.sample_size}\n\n"
         "Deterministic Audit Results:\n"
         f"- p_value_significant (< {ALPHA_THRESHOLD}): {audit.p_value_significant}\n"
         f"- confidence_interval_valid: {audit.confidence_interval_valid}\n"
@@ -336,7 +543,7 @@ def evaluate_experiment(
         f"- effect_size_meaningful (|d| >= {MIN_EFFECT_SIZE}): {audit.effect_size_meaningful}\n"
         f"- passed_all_required: {audit.passed_all_required}\n"
         f"- failure_reasons: {audit.failure_reasons}\n\n"
-        f"Execution Logs:\n{experiment.execution_logs[:2000]}\n\n"
+        f"Execution Logs:\n{normalized_exp.execution_logs[:2000]}\n\n"
         f"Experiment Script:\n```python\n{script_code[:4000]}\n```\n\n"
         f"Paper Analysis Context (excerpt):\n{analysis_excerpt}\n\n"
         "Audit the statistical significance, confidence interval validity, sample size adequacy, "
@@ -363,9 +570,16 @@ def evaluate_experiment(
     if isinstance(response.parsed, CriticReviewSchema):
         review = response.parsed
     elif response.text:
-        review = CriticReviewSchema.model_validate_json(response.text)
+        try:
+            review = CriticReviewSchema.model_validate_json(response.text)
+        except (ValidationError, json.JSONDecodeError) as exc:
+            review = _build_fallback_review(
+                audit, f"Malformed Gemini JSON review response: {exc}"
+            )
     else:
-        raise RuntimeError("Gemini returned an empty response for the critic review.")
+        review = _build_fallback_review(
+            audit, "Gemini returned an empty response for the critic review."
+        )
 
     final_verdict = enforce_verdict_thresholds(review.verdict, audit)
     if final_verdict != review.verdict:
@@ -381,7 +595,7 @@ def evaluate_experiment(
         arxiv_id=arxiv_id,
         paper_title=paper_title,
         verdict=final_verdict,
-        experiment=experiment,
+        experiment=normalized_exp,
         audit=audit,
         review=review,
         model=model,
