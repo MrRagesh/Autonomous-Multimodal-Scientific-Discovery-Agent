@@ -236,8 +236,16 @@ class ResearchMemoryManager:
         )
         self._validated_hypotheses = self._validated_hypotheses[-self.max_papers :]
 
+    # ------------------------------------------------------------------
+    # History Pruning & Priority Ranking
+    # ------------------------------------------------------------------
     def prune_history(self, max_papers: int | None = None) -> int:
         """Prune older/lower-priority paper records beyond the rolling cap.
+
+        Prevents unbounded state growth across long-running discovery loops by
+        sorting records with ``_priority_key`` (``APPROVED`` status, confidence
+        score, and recency) and dropping entries past ``limit`` along with any
+        orphaned ``validated_hypotheses`` entries.
 
         Returns:
             Number of paper records removed from memory.
@@ -257,6 +265,7 @@ class ResearchMemoryManager:
         retained = dict(ordered[:limit])
         pruned_count = len(self._records) - len(retained)
         self._records = retained
+        # Also remove validated hypothesis entries whose parent paper was pruned.
         self._validated_hypotheses = [
             item
             for item in self._validated_hypotheses
@@ -275,9 +284,12 @@ class ResearchMemoryManager:
             verdict_boost = 0
         return (verdict_boost, record.confidence, record.updated_at)
 
+    # ------------------------------------------------------------------
+    # Context-Window Summarization
+    # ------------------------------------------------------------------
     @staticmethod
     def _format_record_block(record: MemoryPaperRecord) -> str:
-        """Format a concise, fixed-budget summary block for a single paper record."""
+        """Format a fixed-budget summary block per paper (bounding long prose fields)."""
         lines = [
             f"### [{record.arxiv_id}] {record.title}",
             f"- Confidence: {record.confidence:.2f} | Verdict: {record.critic_verdict or 'PENDING'} | Updated: {record.updated_at}",
@@ -308,7 +320,14 @@ class ResearchMemoryManager:
         max_chars: int = DEFAULT_MAX_CONTEXT_CHARS,
         exclude_arxiv_id: str | None = None,
     ) -> str:
-        """Return a token-budgeted summary prioritizing recent, high-confidence insights."""
+        """Return a token-budgeted summary prioritizing recent, high-confidence insights.
+
+        Keeps prompt context within token limits via three layers:
+        1. Priority sorting (``APPROVED`` verdict, confidence score, recency).
+        2. Per-record field truncation in ``_format_record_block``.
+        3. Greedy packing up to ``max_chars`` (~4 chars/token) with ellipsis
+           truncation if even the header + top entry approaches the cap.
+        """
         if max_chars <= 0:
             return ""
 
@@ -322,6 +341,7 @@ class ResearchMemoryManager:
 
         prioritized = sorted(candidates, key=self._priority_key, reverse=True)
 
+        # Anchor the compressed prompt with counts and the 3 most recent validated findings.
         header_lines = [
             f"Prior Research Memory ({len(prioritized)} paper(s), prioritized by confidence & recency):"
         ]
@@ -336,6 +356,7 @@ class ResearchMemoryManager:
         sections: list[str] = ["\n".join(header_lines)]
         used_chars = len(sections[0])
 
+        # Greedily pack prioritized paper blocks until the character budget is reached.
         for record in prioritized:
             block = self._format_record_block(record)
             separator = "\n\n"
@@ -351,6 +372,7 @@ class ResearchMemoryManager:
             else:
                 break
 
+        # Final hard-cap guard ensuring output never exceeds max_chars.
         result = "\n\n".join(sections)
         if len(result) > max_chars:
             return result[: max_chars - 3].rstrip() + "..."
