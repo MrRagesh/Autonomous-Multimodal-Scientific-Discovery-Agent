@@ -1,8 +1,18 @@
 """Statistical Critic Agent combining deterministic checks with Gemini reasoning.
 
-Enforces deterministic statistical significance thresholds (`p < 0.05`, valid
-95% confidence intervals excluding zero, and minimum sample size `n >= 30`)
-before combining results with structured Gemini peer-review reasoning.
+Auditing Flow:
+1. Normalize and sanitize experiment payloads (``ExperimentResult``, ``dict``, or JSON
+   strings), failing gracefully on missing metrics or malformed outputs.
+2. Run deterministic statistical gates via ``run_deterministic_checks``:
+   - ``p < 0.05`` significance threshold (``validate_p_value``)
+   - Valid, finite 95% confidence interval excluding ``0.0`` (``validate_confidence_interval``)
+   - Positive sample size meeting ``n >= 30`` per group (``validate_sample_size``)
+   - Effect size advisory check (``|d| >= 0.20``)
+3. Request structured peer-review feedback from Gemini and enforce deterministic
+   gating via ``enforce_verdict_thresholds`` (auto-rejecting if any gate fails).
+4. Serialize strict RFC 8259 JSON audit payloads (``build_structured_audit_payload`` and
+   ``format_structured_audit_json``) alongside Markdown reports saved via
+   ``save_critic_review``.
 """
 
 from __future__ import annotations
@@ -468,11 +478,19 @@ def evaluate_experiment(
     model: str = DEFAULT_MODEL,
     api_key: str | None = None,
 ) -> CriticReviewResult:
-    """Evaluate an experiment's statistical validity using deterministic rules and Gemini."""
+    """Evaluate an experiment's statistical validity using deterministic rules and Gemini.
+
+    Executes the full critic auditing pipeline: normalizes raw experiment inputs,
+    validates ``p < 0.05``, 95% CI zero-exclusion, and ``sample_size >= 30``,
+    queries Gemini for structured statistical reasoning (with fallback on
+    malformed outputs), enforces deterministic gates on the final ``APPROVED`` /
+    ``REJECTED`` verdict, and renders Markdown + strict JSON audit outputs.
+    """
     resolved_key = (api_key or "").strip() or get_gemini_api_key()
     if not resolved_key:
         raise ValueError("GEMINI_API_KEY is required for the Statistical Critic Agent.")
 
+    # Step 1: Normalize raw experiment payloads and run deterministic threshold gates.
     normalized_exp, parse_errors = normalize_experiment_result(experiment, arxiv_id=arxiv_id)
     audit = run_deterministic_checks(experiment)
     if normalized_exp is None:
@@ -511,6 +529,7 @@ def evaluate_experiment(
             model=model,
         )
 
+    # Step 2: Gather available script/report context and solicit Gemini review.
     script_code = (
         normalized_exp.script_path.read_text(encoding="utf-8")
         if normalized_exp.script_path.is_file()
@@ -581,6 +600,7 @@ def evaluate_experiment(
             audit, "Gemini returned an empty response for the critic review."
         )
 
+    # Step 3: Enforce deterministic gates on the final verdict and render Markdown + JSON.
     final_verdict = enforce_verdict_thresholds(review.verdict, audit)
     if final_verdict != review.verdict:
         review = review.model_copy(
@@ -615,7 +635,7 @@ def save_critic_review(
     critic_result: CriticReviewResult,
     reports_dir: str | Path = Path("data") / "reports",
 ) -> Path:
-    """Save the Critic Agent review Markdown file to disk."""
+    """Save the Critic Agent Markdown and embedded structured JSON audit report to disk."""
     target_dir = Path(reports_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
     safe_id = sanitize_filename(critic_result.arxiv_id)
