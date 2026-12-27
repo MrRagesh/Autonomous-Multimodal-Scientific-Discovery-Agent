@@ -1,15 +1,16 @@
 """Persistent, token-budgeted research memory manager for multi-paper runs.
 
-Provides three core capabilities across multi-paper discovery runs:
-1. **JSON State Persistence** (`load`, `save`): Persists paper analyses,
-   figure findings, experiment metrics, critic verdicts, and validated
-   hypotheses to `data/memory/research_memory.json`.
-2. **History Pruning** (`prune_history`, `_enforce_rolling_limit`): Keeps
-   long-running discovery sessions bounded by retaining the highest-priority
-   and most recent records up to `max_papers`.
-3. **Context-Window Summarization** (`get_compressed_context`): Produces a
-   character-budgeted summary prioritizing `APPROVED`, high-confidence, and
-   recent insights for downstream prompt injection.
+State & Memory Lifecycle:
+- **JSON State Persistence (`load` / `save`)**: Serializes structured paper
+  records, experiment metrics, critic verdicts, and validated hypotheses to
+  `data/memory/research_memory.json` with graceful fallback on missing or
+  corrupted state files.
+- **History Pruning (`prune_history`, `_enforce_rolling_limit`)**: Bounds
+  long-running discovery sessions by retaining the highest-priority and most
+  recent records up to `max_papers`.
+- **Context-Window Summarization (`get_compressed_context`)**: Compresses stored
+  insights into a character-budgeted summary prioritizing `APPROVED` and
+  high-confidence entries for downstream prompts.
 """
 
 from __future__ import annotations
@@ -86,6 +87,9 @@ class ResearchMemoryManager:
         self._validated_hypotheses: list[dict[str, Any]] = []
         self.load()
 
+    # ------------------------------------------------------------------
+    # JSON State Persistence (load / save)
+    # ------------------------------------------------------------------
     def load(self) -> None:
         """Load persisted memory from disk, resetting cleanly if missing or malformed."""
         if not self.memory_path.is_file():
@@ -93,6 +97,7 @@ class ResearchMemoryManager:
             self._validated_hypotheses = []
             return
 
+        # Recover cleanly from unreadable or corrupted JSON state files.
         try:
             raw = json.loads(self.memory_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
@@ -120,6 +125,7 @@ class ResearchMemoryManager:
 
     def save(self) -> Path:
         """Persist current memory state to JSON on disk."""
+        # Ensure parent directory exists before writing serialized JSON state.
         self.memory_path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "version": 1,
