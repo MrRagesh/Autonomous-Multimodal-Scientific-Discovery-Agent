@@ -169,6 +169,65 @@ def run_deterministic_checks(experiment: ExperimentResult) -> DeterministicAudit
     )
 
 
+def build_structured_audit_payload(
+    arxiv_id: str,
+    paper_title: str,
+    verdict: Literal["APPROVED", "REJECTED"],
+    experiment: ExperimentResult,
+    audit: DeterministicAudit,
+    review: CriticReviewSchema,
+    model: str,
+) -> dict[str, object]:
+    """Build a structured JSON-serializable audit dictionary with explicit PASS/FAIL flags."""
+    ci_passed = audit.confidence_interval_valid and audit.confidence_interval_excludes_zero
+    return {
+        "arxiv_id": arxiv_id,
+        "paper_title": paper_title,
+        "verdict": verdict,
+        "model": model,
+        "thresholds": {
+            "alpha_p_value": ALPHA_THRESHOLD,
+            "min_sample_size": MIN_SAMPLE_SIZE,
+            "min_effect_size": MIN_EFFECT_SIZE,
+        },
+        "checks": {
+            "p_value": {
+                "status": "PASS" if audit.p_value_significant else "FAIL",
+                "passed": audit.p_value_significant,
+                "observed": experiment.p_value,
+                "threshold": f"< {ALPHA_THRESHOLD}",
+            },
+            "confidence_interval_95": {
+                "status": "PASS" if ci_passed else "FAIL",
+                "passed": ci_passed,
+                "observed": experiment.confidence_interval_95,
+                "valid_bounds": audit.confidence_interval_valid,
+                "excludes_zero": audit.confidence_interval_excludes_zero,
+            },
+            "sample_size": {
+                "status": "PASS" if audit.sample_size_adequate else "FAIL",
+                "passed": audit.sample_size_adequate,
+                "observed": experiment.sample_size,
+                "threshold": f">= {MIN_SAMPLE_SIZE}",
+            },
+            "effect_size": {
+                "status": "PASS" if audit.effect_size_meaningful else "FAIL",
+                "passed": audit.effect_size_meaningful,
+                "observed": experiment.effect_size,
+                "threshold": f">= {MIN_EFFECT_SIZE}",
+            },
+        },
+        "deterministic_audit": asdict(audit),
+        "experiment_metrics": experiment.to_metrics_dict(),
+        "review": review.model_dump(),
+    }
+
+
+def format_structured_audit_json(payload: dict[str, object]) -> str:
+    """Serialize a structured statistical audit payload to formatted JSON."""
+    return json.dumps(payload, indent=2)
+
+
 def _format_critic_markdown(
     arxiv_id: str,
     paper_title: str,
@@ -195,13 +254,16 @@ def _format_critic_markdown(
         else "- None (all deterministic checks passed)."
     )
 
-    payload = {
-        "arxiv_id": arxiv_id,
-        "verdict": verdict,
-        "deterministic_audit": asdict(audit),
-        "experiment_metrics": experiment.to_metrics_dict(),
-        "review": review.model_dump(),
-    }
+    payload = build_structured_audit_payload(
+        arxiv_id=arxiv_id,
+        paper_title=paper_title,
+        verdict=verdict,
+        experiment=experiment,
+        audit=audit,
+        review=review,
+        model=model,
+    )
+    formatted_json = format_structured_audit_json(payload)
 
     return (
         f"# Statistical Critic Review: {paper_title}\n\n"
@@ -232,7 +294,7 @@ def _format_critic_markdown(
         f"{revisions_md}\n\n"
         "## Structured JSON Output\n"
         "```json\n"
-        f"{json.dumps(payload, indent=2)}\n"
+        f"{formatted_json}\n"
         "```\n"
     )
 
